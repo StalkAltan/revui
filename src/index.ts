@@ -11,12 +11,15 @@ import {
   NavigableDiffEvents,
   BoxRenderable,
   TextRenderable,
+  ScrollBoxRenderable,
+  TextareaRenderable,
   SyntaxStyle,
   type CliRenderer,
   type KeyEvent,
   type NavigableLineInfo,
 } from "../opentui/packages/core/src/index"
 import { parseColor, type RGBA } from "../opentui/packages/core/src/lib/RGBA"
+import { t, dim, type StyledText } from "../opentui/packages/core/src/lib/styled-text"
 
 // Theme configuration
 interface Theme {
@@ -246,14 +249,92 @@ let currentDiffIndex = 0
 let showHelp = false
 let concealEnabled = true
 
+// Comment dialog state
+let showCommentDialog = false
+let commentDialog: BoxRenderable
+let selectionPreviewScroll: ScrollBoxRenderable
+let selectedContentText: TextRenderable
+let commentTextarea: TextareaRenderable
+
+// Comment callback (no-op by default)
+type CommentCallback = (selectedLines: NavigableLineInfo[], comment: string) => void
+let onCommentSubmit: CommentCallback = (_lines, _comment) => {}
+
+// Configurable key for opening comment dialog
+const COMMENT_KEY = "c"
+
 // UI components
 let renderer: CliRenderer
 let container: BoxRenderable
-let titleBox: BoxRenderable
+
+let fileHeader: BoxRenderable
+let filenameText: TextRenderable
+let navIndicator: TextRenderable
+let scrollBox: ScrollBoxRenderable
 let diffRenderable: NavigableDiffRenderable
 let statusBar: TextRenderable
 let helpModal: BoxRenderable
 let syntaxStyle: SyntaxStyle
+
+function getFilenameFromDiff(diff: string): string {
+  const match = diff.match(/^\+\+\+ (?:b\/)?(.+)$/m)
+  return match ? match[1] : "Unknown file"
+}
+
+function getNavIndicatorContent(): StyledText {
+  const total = exampleDiffs.length
+  const current = currentDiffIndex + 1
+
+  const leftArrow = currentDiffIndex === 0 ? dim("◀") : "◀"
+  const rightArrow = currentDiffIndex === total - 1 ? dim("▶") : "▶"
+
+  return t`${leftArrow} ${current}/${total} ${rightArrow}`
+}
+
+function updateDiff() {
+  const diff = exampleDiffs[currentDiffIndex]
+  diffRenderable.diff = diff.diff
+  diffRenderable.filetype = diff.filetype
+  filenameText.content = getFilenameFromDiff(diff.diff)
+  navIndicator.content = getNavIndicatorContent()
+  applyTheme(currentThemeIndex)
+  updateStatusBar()
+}
+
+function openCommentDialog() {
+  const lines = diffRenderable.selectedLines
+  
+  // Calculate preview height: min 3, max 15, expands with selection size
+  const previewLines = Math.min(15, Math.max(3, lines.length))
+  
+  // Total dialog height: preview + divider(1) + label(1) + textarea(5) + padding(2) + border(2)
+  const textareaMinHeight = 5
+  const dialogHeight = previewLines + 1 + 1 + textareaMinHeight + 4
+  
+  // Update dialog dimensions dynamically
+  commentDialog.height = dialogHeight
+  commentDialog.marginTop = -Math.floor(dialogHeight / 2)
+  selectionPreviewScroll.height = previewLines
+  
+  // Format content with diff markers
+  const content = lines.map(l => {
+    const prefix = l.type === "add" ? "+" : l.type === "remove" ? "-" : " "
+    return `${prefix} ${l.content}`
+  }).join("\n")
+  selectedContentText.content = content || "(no selection)"
+  
+  // Show dialog and focus textarea
+  showCommentDialog = true
+  commentDialog.visible = true
+  commentTextarea.focus()
+}
+
+function closeCommentDialog() {
+  showCommentDialog = false
+  commentDialog.visible = false
+  commentTextarea.setText("")
+  commentTextarea.blur()
+}
 
 function updateStatusBar() {
   if (!statusBar || !diffRenderable) return
@@ -277,14 +358,19 @@ function applyTheme(themeIndex: number) {
   const theme = themes[themeIndex]
 
   renderer.setBackgroundColor(theme.backgroundColor)
-  titleBox.borderColor = theme.borderColor
-  titleBox.backgroundColor = theme.backgroundColor
   helpModal.borderColor = theme.borderColor
   helpModal.backgroundColor = theme.backgroundColor
 
-  // Update title
-  const diffName = exampleDiffs[currentDiffIndex].name
-  titleBox.title = `Diff Viewer - ${theme.name} - ${diffName}`
+  // Update comment dialog theme
+  if (commentDialog) {
+    commentDialog.borderColor = theme.borderColor
+    commentDialog.backgroundColor = theme.backgroundColor
+  }
+
+  // Update file header theme
+  if (fileHeader) {
+    fileHeader.borderColor = theme.borderColor
+  }
 
   // Recreate syntax style
   if (syntaxStyle) {
@@ -308,6 +394,16 @@ function applyTheme(themeIndex: number) {
 }
 
 function handleKeypress(key: KeyEvent) {
+  // Handle comment dialog when open
+  if (showCommentDialog) {
+    if (key.name === "escape") {
+      closeCommentDialog()
+      return
+    }
+    // Textarea handles its own keypresses when focused, so just return
+    return
+  }
+
   // Toggle help
   if (key.raw === "?") {
     showHelp = !showHelp
@@ -361,11 +457,7 @@ function handleKeypress(key: KeyEvent) {
     case "d":
       if (!key.ctrl && !key.meta) {
         currentDiffIndex = (currentDiffIndex + 1) % exampleDiffs.length
-        const diff = exampleDiffs[currentDiffIndex]
-        diffRenderable.diff = diff.diff
-        diffRenderable.filetype = diff.filetype
-        applyTheme(currentThemeIndex) // Update title
-        updateStatusBar() // Update status bar with new diff info
+        updateDiff()
       }
       break
 
@@ -373,6 +465,27 @@ function handleKeypress(key: KeyEvent) {
       if (!key.ctrl && !key.meta) {
         concealEnabled = !concealEnabled
         diffRenderable.conceal = concealEnabled
+      }
+      break
+
+    case COMMENT_KEY:
+      if (!key.ctrl && !key.meta) {
+        key.preventDefault() // Prevent 'c' from being typed into the textarea
+        openCommentDialog()
+      }
+      break
+
+    case "left":
+      if (!key.ctrl && !key.meta && currentDiffIndex > 0) {
+        currentDiffIndex--
+        updateDiff()
+      }
+      break
+
+    case "right":
+      if (!key.ctrl && !key.meta && currentDiffIndex < exampleDiffs.length - 1) {
+        currentDiffIndex++
+        updateDiff()
       }
       break
   }
@@ -394,34 +507,51 @@ async function main() {
   // Create main container
   container = new BoxRenderable(renderer, {
     id: "container",
-    padding: 1,
+    padding: 0,
     flexDirection: "column",
   })
   renderer.root.add(container)
 
-  // Create title bar
-  titleBox = new BoxRenderable(renderer, {
-    id: "title-box",
-    height: 3,
-    border: true,
-    borderStyle: "double",
-    borderColor: theme.borderColor,
-    backgroundColor: theme.backgroundColor,
-    title: `Diff Viewer - ${theme.name} - ${diff.name}`,
-    titleAlignment: "center",
-  })
-  container.add(titleBox)
-
-  // Instructions
-  const instructions = new TextRenderable(renderer, {
-    id: "instructions",
-    content: "Press ? for keybindings",
-    fg: "#888888",
-  })
-  titleBox.add(instructions)
-
   // Create syntax style
   syntaxStyle = SyntaxStyle.fromStyles(theme.syntaxStyle)
+
+  // Create file header
+  fileHeader = new BoxRenderable(renderer, {
+    id: "file-header",
+    height: 3,
+    border: true,
+    borderStyle: "single",
+    borderColor: theme.borderColor,
+    flexDirection: "row",
+    flexShrink: 0,
+  })
+
+  filenameText = new TextRenderable(renderer, {
+    id: "filename-text",
+    content: getFilenameFromDiff(diff.diff),
+    flexGrow: 1,
+    paddingLeft: 1,
+  })
+
+  navIndicator = new TextRenderable(renderer, {
+    id: "nav-indicator",
+    content: getNavIndicatorContent(),
+    paddingRight: 1,
+  })
+
+  fileHeader.add(filenameText)
+  fileHeader.add(navIndicator)
+  container.add(fileHeader)
+
+  // Create scroll box for diff
+  scrollBox = new ScrollBoxRenderable(renderer, {
+    id: "diff-scroll",
+    scrollY: true,
+    scrollX: false,
+    flexGrow: 1,
+    flexShrink: 1,
+  })
+  container.add(scrollBox)
 
   // Create navigable diff renderable
   diffRenderable = new NavigableDiffRenderable(renderer, {
@@ -449,10 +579,10 @@ async function main() {
     // Cursor styling
     cursorMarker: "▶",
     cursorMarkerColor: "#00FFFF",
-    cursorLineBg: "rgba(255,255,255,0.1)",
-    cursorLineGutterBg: "rgba(255,255,255,0.15)",
+    cursorLineBg: "#2a2a2a",
+    cursorLineGutterBg: "#333333",
   })
-  container.add(diffRenderable)
+  scrollBox.add(diffRenderable)
 
   // Listen for line changes to update status bar
   diffRenderable.on(NavigableDiffEvents.LINE_CHANGED, (_index: number, _lineInfo: NavigableLineInfo | null) => {
@@ -479,9 +609,9 @@ async function main() {
     left: "50%",
     top: "50%",
     width: 55,
-    height: 18,
+    height: 20,
     marginLeft: -27,
-    marginTop: -9,
+    marginTop: -10,
     border: true,
     borderStyle: "double",
     borderColor: theme.borderColor,
@@ -496,8 +626,12 @@ async function main() {
   const helpContent = new TextRenderable(renderer, {
     id: "help-content",
     content: `Navigation:
-  j / Down : Move cursor down
-  k / Up   : Move cursor up
+  j / Down  : Move cursor down
+  k / Up    : Move cursor up
+  Left      : Previous file (no wrap)
+  Right     : Next file (no wrap)
+  Space     : Toggle multi-line selection
+  Escape    : Clear selection
 
 View Controls:
   V : Toggle view mode (Unified/Split)
@@ -507,7 +641,10 @@ View Controls:
 
 Theme & Content:
   T : Cycle through themes
-  D : Cycle through diff examples
+  D : Cycle through diff examples (wraps)
+
+Actions:
+  C : Comment on selection
 
 Other:
   ? : Toggle this help screen
@@ -516,6 +653,85 @@ Other:
   })
   helpModal.add(helpContent)
   renderer.root.add(helpModal)
+
+  // Create comment dialog (hidden by default)
+  commentDialog = new BoxRenderable(renderer, {
+    id: "comment-dialog",
+    position: "absolute",
+    left: "50%",
+    top: "50%",
+    width: 80,
+    height: 16,  // Initial height, adjusted dynamically
+    marginLeft: -40,
+    marginTop: -8,
+    border: true,
+    borderStyle: "double",
+    borderColor: theme.borderColor,
+    backgroundColor: theme.backgroundColor,
+    title: "Comment on Selection",
+    titleAlignment: "center",
+    padding: 1,
+    zIndex: 100,
+    visible: false,
+    flexDirection: "column",
+  })
+
+  // Scrollable container for selection preview
+  selectionPreviewScroll = new ScrollBoxRenderable(renderer, {
+    id: "selection-preview-scroll",
+    height: 5,
+    flexShrink: 0,
+    scrollY: true,
+  })
+  commentDialog.add(selectionPreviewScroll)
+
+  // Selected content text (inside scrollable container)
+  selectedContentText = new TextRenderable(renderer, {
+    id: "selected-content",
+    content: "",
+    fg: "#888888",
+  })
+  selectionPreviewScroll.add(selectedContentText)
+
+  // Divider line
+  const dialogDivider = new TextRenderable(renderer, {
+    id: "dialog-divider",
+    content: "─".repeat(76),
+    fg: "#444444",
+    height: 1,
+    flexShrink: 0,
+  })
+  commentDialog.add(dialogDivider)
+
+  // Label for textarea
+  const textareaLabel = new TextRenderable(renderer, {
+    id: "textarea-label",
+    content: "Your comment:",
+    fg: "#aaaaaa",
+    height: 1,
+    flexShrink: 0,
+  })
+  commentDialog.add(textareaLabel)
+
+  // Comment textarea
+  commentTextarea = new TextareaRenderable(renderer, {
+    id: "comment-textarea",
+    placeholder: "Enter your comment... (Cmd+Enter to submit, Escape to cancel)",
+    backgroundColor: "#1a1a1a",
+    textColor: "#ffffff",
+    focusedBackgroundColor: "#252525",
+    focusedTextColor: "#ffffff",
+    flexGrow: 1,
+    onSubmit: () => {
+      const comment = commentTextarea.plainText
+      const lines = diffRenderable.selectedLines
+      onCommentSubmit(lines, comment)
+      closeCommentDialog()
+    },
+  })
+  commentDialog.add(commentTextarea)
+
+  renderer.root.add(commentDialog)
 
   // Setup keyboard handler
   renderer.keyInput.on("keypress", handleKeypress)
