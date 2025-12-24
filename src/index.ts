@@ -7,12 +7,14 @@
 
 import {
   createCliRenderer,
-  DiffRenderable,
+  NavigableDiffRenderable,
+  NavigableDiffEvents,
   BoxRenderable,
   TextRenderable,
   SyntaxStyle,
   type CliRenderer,
   type KeyEvent,
+  type NavigableLineInfo,
 } from "../opentui/packages/core/src/index"
 import { parseColor, type RGBA } from "../opentui/packages/core/src/lib/RGBA"
 
@@ -248,9 +250,28 @@ let concealEnabled = true
 let renderer: CliRenderer
 let container: BoxRenderable
 let titleBox: BoxRenderable
-let diffRenderable: DiffRenderable
+let diffRenderable: NavigableDiffRenderable
+let statusBar: TextRenderable
 let helpModal: BoxRenderable
 let syntaxStyle: SyntaxStyle
+
+function updateStatusBar() {
+  if (!statusBar || !diffRenderable) return
+
+  const lineInfo = diffRenderable.currentLine
+  const lineIndex = diffRenderable.currentLineIndex
+  const totalLines = diffRenderable.lineCount
+
+  if (!lineInfo) {
+    statusBar.content = "No diff loaded"
+    return
+  }
+
+  const lineType = lineInfo.type === "add" ? "+" : lineInfo.type === "remove" ? "-" : " "
+  const lineNum = lineInfo.rightLineNum ?? lineInfo.leftLineNum ?? "?"
+
+  statusBar.content = `Line ${lineIndex + 1}/${totalLines} [${lineType}] L${lineNum} | j/k or arrows to navigate | ? for help`
+}
 
 function applyTheme(themeIndex: number) {
   const theme = themes[themeIndex]
@@ -303,6 +324,11 @@ function handleKeypress(key: KeyEvent) {
     return
   }
 
+  // Let the navigable diff handle navigation keys
+  if (diffRenderable.handleKeyPress(key)) {
+    return
+  }
+
   switch (key.name) {
     case "v":
       if (!key.ctrl && !key.meta) {
@@ -339,6 +365,7 @@ function handleKeypress(key: KeyEvent) {
         diffRenderable.diff = diff.diff
         diffRenderable.filetype = diff.filetype
         applyTheme(currentThemeIndex) // Update title
+        updateStatusBar() // Update status bar with new diff info
       }
       break
 
@@ -396,8 +423,8 @@ async function main() {
   // Create syntax style
   syntaxStyle = SyntaxStyle.fromStyles(theme.syntaxStyle)
 
-  // Create diff renderable
-  diffRenderable = new DiffRenderable(renderer, {
+  // Create navigable diff renderable
+  diffRenderable = new NavigableDiffRenderable(renderer, {
     id: "diff-display",
     diff: diff.diff,
     view: currentView,
@@ -419,8 +446,31 @@ async function main() {
     selectionFg: theme.selectionFg,
     flexGrow: 1,
     flexShrink: 1,
+    // Cursor styling
+    cursorMarker: "▶",
+    cursorMarkerColor: "#00FFFF",
+    cursorLineBg: "rgba(255,255,255,0.1)",
+    cursorLineGutterBg: "rgba(255,255,255,0.15)",
   })
   container.add(diffRenderable)
+
+  // Listen for line changes to update status bar
+  diffRenderable.on(NavigableDiffEvents.LINE_CHANGED, (_index: number, _lineInfo: NavigableLineInfo | null) => {
+    updateStatusBar()
+  })
+
+  // Create status bar
+  statusBar = new TextRenderable(renderer, {
+    id: "status-bar",
+    content: "",
+    fg: "#888888",
+    height: 1,
+    flexShrink: 0,
+  })
+  container.add(statusBar)
+
+  // Initial status bar update (after a microtask to ensure navigation data is built)
+  queueMicrotask(() => updateStatusBar())
 
   // Create help modal (hidden by default)
   helpModal = new BoxRenderable(renderer, {
@@ -429,9 +479,9 @@ async function main() {
     left: "50%",
     top: "50%",
     width: 55,
-    height: 14,
+    height: 18,
     marginLeft: -27,
-    marginTop: -7,
+    marginTop: -9,
     border: true,
     borderStyle: "double",
     borderColor: theme.borderColor,
@@ -445,7 +495,11 @@ async function main() {
 
   const helpContent = new TextRenderable(renderer, {
     id: "help-content",
-    content: `View Controls:
+    content: `Navigation:
+  j / Down : Move cursor down
+  k / Up   : Move cursor up
+
+View Controls:
   V : Toggle view mode (Unified/Split)
   L : Toggle line numbers
   W : Toggle wrap mode (None/Word)
