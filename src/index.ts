@@ -20,6 +20,7 @@ import {
 } from "../opentui/packages/core/src/index"
 import { parseColor, type RGBA } from "../opentui/packages/core/src/lib/RGBA"
 import { t, dim, type StyledText } from "../opentui/packages/core/src/lib/styled-text"
+import { getUncommittedChanges, mapToDiffEntries, type DiffEntry } from "./git"
 
 // Theme configuration
 interface Theme {
@@ -148,97 +149,22 @@ const themes: Theme[] = [
   },
 ]
 
-// Example diffs
-const exampleDiffs = [
+// Fallback example diffs (used when no git changes are available)
+const fallbackDiffs: DiffEntry[] = [
   {
-    name: "TypeScript Calculator",
+    name: "example.ts",
     filetype: "typescript",
-    diff: `--- a/calculator.ts
-+++ b/calculator.ts
-@@ -1,13 +1,20 @@
- class Calculator {
-   add(a: number, b: number): number {
-     return a + b;
-   }
- 
--  subtract(a: number, b: number): number {
--    return a - b;
-+  subtract(a: number, b: number, c: number = 0): number {
-+    return a - b - c;
-   }
- 
-   multiply(a: number, b: number): number {
-     return a * b;
-   }
-+
-+  divide(a: number, b: number): number {
-+    if (b === 0) {
-+      throw new Error("Division by zero");
-+    }
-+    return a / b;
-+  }
- }`,
-  },
-  {
-    name: "JSON Config",
-    filetype: "json",
-    diff: `--- a/config.json
-+++ b/config.json
-@@ -1,9 +1,15 @@
- {
--  "name": "my-app",
--  "version": "1.0.0",
-+  "name": "my-awesome-app",
-+  "version": "2.0.0",
-   "config": {
--    "port": 3000,
--    "host": "localhost"
-+    "port": 8080,
-+    "host": "0.0.0.0",
-+    "ssl": true,
-+    "timeout": 30000
-   },
--  "debug": false
-+  "debug": true,
-+  "features": {
-+    "analytics": true,
-+    "logging": "verbose"
-+  }
- }`,
-  },
-  {
-    name: "Markdown README",
-    filetype: "markdown",
-    diff: `--- a/README.md
-+++ b/README.md
-@@ -1,12 +1,21 @@
- # Project Name
- 
--A simple project description.
-+A comprehensive project description with detailed features.
- 
- ## Features
- 
--- Feature 1
--- Feature 2
-+- **Feature 1**: Enhanced with new capabilities
-+- **Feature 2**: Now supports multiple formats
-+- **Feature 3**: Added real-time synchronization
- 
- ## Installation
- 
--\`npm install\`
-+\`\`\`bash
-+npm install
-+# or
-+yarn install
-+\`\`\`
-+
-+## Usage
-+
-+See the [documentation](./docs) for detailed usage instructions.`,
+    diff: `--- /dev/null
++++ b/example.ts
+@@ -0,0 +1,3 @@
++// No uncommitted changes found
++// Make some changes to files in this repository
++// and they will appear here`,
   },
 ]
+
+// Diffs to display (loaded dynamically or fallback)
+let exampleDiffs: DiffEntry[] = fallbackDiffs
 
 // App state
 let currentView: "unified" | "split" = "unified"
@@ -492,6 +418,15 @@ function handleKeypress(key: KeyEvent) {
 }
 
 async function main() {
+  // Load uncommitted changes from git
+  const changes = await getUncommittedChanges()
+  const diffs = mapToDiffEntries(changes)
+
+  // Use git changes if available, otherwise fallback
+  if (diffs.length > 0) {
+    exampleDiffs = diffs
+  }
+
   const theme = themes[currentThemeIndex]
   const diff = exampleDiffs[currentDiffIndex]
 
